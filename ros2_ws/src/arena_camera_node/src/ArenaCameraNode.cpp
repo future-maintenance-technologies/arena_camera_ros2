@@ -635,7 +635,7 @@ void ArenaCameraNode::set_nodes_trigger_mode_()
     // Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSelector", "FrameStart");
     Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerActivation","RisingEdge");
 
-    log_warn("\ttrigger_source=encoder (quadrature encoder on Line2/Line3)");
+    log_info("\ttrigger_source=encoder (quadrature encoder on Line2/Line3)");
   }
   // PTP-synchronized capture: every camera waits for a broadcast action
   // command and exposes at the same scheduled PTP time. See
@@ -654,12 +654,12 @@ void ArenaCameraNode::set_nodes_trigger_mode_()
     Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupKey", 1);
     Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupMask", 1);
 
-    log_warn("\ttrigger_source=action (PTP scheduled action command)");
+    log_info("\ttrigger_source=action (PTP scheduled action command)");
   }
   // continuous / free-run
   else {
     Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerMode", "Off");
-    log_warn("\ttrigger_source=continuous (free-run)");
+    log_info("\ttrigger_source=continuous (free-run)");
   }
 }
 
