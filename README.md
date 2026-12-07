@@ -162,6 +162,15 @@ Per-camera parameters:
 - `trigger_source` - `continuous` (free-run, default), `encoder` (quadrature encoder), or `action` (PTP scheduled action command).
   Passing the legacy `trigger_mode:=true` is equivalent to `trigger_source:=encoder`.
 - `ptp_enable` - keep PTP on (default `true`) so device image timestamps share the grandmaster clock and stay comparable across cameras.
+- `frame_timeout_s` - how long one wait for an image lasts (default `2.0`; `0` waits forever). When it runs out, a camera
+  that is not encoder-triggered logs `No image for N s` with its stream counters (again every 30 s while silent) and
+  `Images resumed after N s` when images return. A parked line scan's silence is normal and is not logged. The first
+  image gets 30 s, since the cameras start one after another.
+- `stream_stats_period_s` - how often the stream's loss counters (`LostFrameCount`, `MissedImageCount`,
+  `MissedPacketCount`, `CumulativeMissedImageCount`, `CumulativeIncompleteImageCount`) and the camera's
+  `DeviceTemperature` are read (default `10`; `0` never). A change in a loss counter is logged at warn; otherwise the
+  values are logged at info every 60 reads. Missed packets point at the network; silence with no missed packets means
+  the camera sent nothing; `temp=?` means the camera could not be reached.
 
 `high_speed_trigger_node` parameters:
 

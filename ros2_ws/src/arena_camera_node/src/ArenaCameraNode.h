@@ -9,9 +9,12 @@
 
 // std
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 // ros
 #include <rclcpp/rclcpp.hpp>
@@ -99,6 +102,15 @@ class ArenaCameraNode : public rclcpp::Node
   std::thread       m_grab_thread_;
   std::atomic<bool> m_running_{true};
 
+  // How long one GetImage() waits before the loop reports the silence and waits again; 0 waits forever.
+  double frame_timeout_s_;
+  // How often the grab loop reads the stream's loss counters and the camera temperature; 0 never.
+  double stream_stats_period_s_;
+  // The stream's loss counters (names ending in Count that say Lost, Missed, Incomplete, Resend, Failed, Dropped,
+  // Underrun or Error), found once when the stream starts, with the values last logged.
+  std::vector<std::pair<std::string, GenApi::CIntegerPtr>> m_loss_counters_;
+  std::vector<int64_t> m_loss_counter_values_;
+
   std::string pub_qos_history_;
   bool        is_passed_pub_qos_history_;
 
@@ -134,6 +146,10 @@ class ArenaCameraNode : public rclcpp::Node
 
   // Streaming
   void publish_images_();
+  void find_loss_counters_();
+  // "LostFrameCount=0 MissedImageCount=3 ... temp=48.2C"; `changed` says whether a loss counter moved since the last
+  // call.
+  std::string stream_stats_(bool& changed);
 
   // Trigger service (low-rate, not part of the pipeline)
   void publish_an_image_on_trigger_(

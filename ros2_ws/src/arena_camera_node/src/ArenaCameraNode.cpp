@@ -1,5 +1,6 @@
 // clang-format off
 #include <algorithm>  // std::any_of
+#include <cstdio>  // snprintf
 #include <cstring>  // memcopy
 #include <stdexcept>  // std::runtime_err
 #include <string>
@@ -96,6 +97,15 @@ void ArenaCameraNode::parse_parameters_()
     // vehicle speed on a stationary vehicle. 0 keeps the camera's own default.
     nextParameterToDeclare = "line_rate_hz";
     line_rate_hz_ = this->declare_parameter("line_rate_hz", 0.0);
+
+    // A camera that stops sending used to leave the grab loop silent forever. Now each wait ends after this long, the
+    // silence is logged with the stream's loss counters, and the loop waits again. 0 waits forever.
+    nextParameterToDeclare = "frame_timeout_s";
+    frame_timeout_s_ = this->declare_parameter("frame_timeout_s", 2.0);
+
+    // Loss counters and camera temperature are read this often and logged when a loss counter moves. 0 never.
+    nextParameterToDeclare = "stream_stats_period_s";
+    stream_stats_period_s_ = this->declare_parameter("stream_stats_period_s", 10.0);
 
     nextParameterToDeclare = "ptp_enable";
     ptp_enable_ = this->declare_parameter("ptp_enable", true);
@@ -302,33 +312,161 @@ void ArenaCameraNode::run_()
   m_grab_thread_ = std::thread(&ArenaCameraNode::publish_images_, this);
 }
 
+namespace
+{
+bool is_loss_counter(std::string const& name)
+{
+  auto ends_with = [&](std::string const& suffix) {
+    return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+  };
+  if (!ends_with("Count")) return false;
+  for (char const* word : {"Lost", "Missed", "Incomplete", "Resend", "Failed", "Dropped", "Underrun", "Error"}) {
+    if (name.find(word) != std::string::npos) return true;
+  }
+  return false;
+}
+
+std::string fixed(double value, int decimals)
+{
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.*f", decimals, value);
+  return buf;
+}
+}  // namespace
+
+void ArenaCameraNode::find_loss_counters_()
+{
+  m_loss_counters_.clear();
+  m_loss_counter_values_.clear();
+  try {
+    GenApi::NodeList_t nodes;
+    m_pDevice->GetTLStreamNodeMap()->GetNodes(nodes);
+    for (auto* node : nodes) {
+      std::string const name = node->GetName().c_str();
+      if (!is_loss_counter(name)) continue;
+      GenApi::CIntegerPtr counter(node);
+      if (!counter.IsValid() || !GenApi::IsReadable(counter)) continue;
+      m_loss_counters_.emplace_back(name, counter);
+      m_loss_counter_values_.push_back(-1);
+    }
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("Could not list the stream's counters: ") + e.GetDescription());
+  }
+}
+
+std::string ArenaCameraNode::stream_stats_(bool& changed)
+{
+  changed = false;
+  std::string out;
+  for (size_t i = 0; i < m_loss_counters_.size(); ++i) {
+    std::string const& name = m_loss_counters_[i].first;
+    std::string const shown = name.rfind("Stream", 0) == 0 ? name.substr(6) : name;
+    try {
+      int64_t const value = m_loss_counters_[i].second->GetValue();
+      if (value != m_loss_counter_values_[i]) changed = true;
+      m_loss_counter_values_[i] = value;
+      out += shown + "=" + std::to_string(value) + " ";
+    } catch (GenICam::GenericException&) {
+      out += shown + "=? ";
+    }
+  }
+  if (m_loss_counters_.empty()) out += "(no loss counters) ";
+  // The camera's own temperature, over GigE Vision control: slow when the camera has gone, so read last.
+  try {
+    GenApi::CFloatPtr temp = m_pDevice->GetNodeMap()->GetNode("DeviceTemperature");
+    if (temp.IsValid() && GenApi::IsReadable(temp)) out += "temp=" + fixed(temp->GetValue(), 1) + "C";
+  } catch (GenICam::GenericException&) {
+    out += "temp=?";
+  }
+  return out;
+}
+
 void ArenaCameraNode::publish_images_()
 {
-  Arena::IImage* pImage = nullptr;
+  using Clock = std::chrono::steady_clock;
+  auto seconds_since = [](Clock::time_point t) {
+    return std::chrono::duration<double>(Clock::now() - t).count();
+  };
+  uint64_t const timeout_ms =
+      frame_timeout_s_ > 0 ? static_cast<uint64_t>(frame_timeout_s_ * 1000.0) : 999999999999ULL;
+  // An encoder-triggered line scan gets no images while the rig is parked; that silence is normal.
+  bool const report_silence = trigger_source_ != "encoder";
+  auto const stats_period = std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(stream_stats_period_s_ > 0 ? stream_stats_period_s_ : 0.0));
+  // An unchanged report is still logged this often, at info, as a record of the counters and temperature.
+  int const checks_per_heartbeat = 60;
+
+  find_loss_counters_();
+  bool changed = false;
+  log_info("Stream counters at start: " + stream_stats_(changed));
+
+  auto last_image = Clock::now();
+  // The cameras start one after another and pause together while each joins, so the first image can take several
+  // seconds: allow 30 s before calling that silence.
+  auto next_silence_report = Clock::now() + std::chrono::seconds(30);
+  bool got_first_image = false;
+  auto next_stats = Clock::now() + stats_period;
+  int checks_since_logged = 0;
+  bool silent = false;
+
   while (rclcpp::ok() && m_running_) {
+    Arena::IImage* pImage = nullptr;
+    try {
+      pImage = m_pDevice->GetImage(timeout_ms);
+    } catch (GenICam::TimeoutException&) {
+      if (!m_running_) break;
+      silent = true;
+      if (report_silence && Clock::now() >= next_silence_report) {
+        log_warn("No image for " + fixed(seconds_since(last_image), 1) + " s; stream: " + stream_stats_(changed));
+        next_silence_report = Clock::now() + std::chrono::seconds(30);
+        checks_since_logged = 0;
+      }
+      continue;
+    } catch (std::exception& e) {
+      if (!m_running_) break;
+      log_warn(std::string("GetImage failed: ") + e.what());
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
+
+    if (!got_first_image) {
+      log_info("First image after " + fixed(seconds_since(last_image), 1) + " s");
+    } else if (silent && report_silence) {
+      log_info("Images resumed after " + fixed(seconds_since(last_image), 1) + " s; stream: " +
+               stream_stats_(changed));
+      checks_since_logged = 0;
+    }
+    got_first_image = true;
+    silent = false;
+    last_image = Clock::now();
+    next_silence_report = Clock::time_point::min();
+
     try {
       auto p_image_msg = std::make_unique<sensor_msgs::msg::Image>();
-      // std::cout << "error 1" << "\n";
-      pImage = m_pDevice->GetImage(999999999999);  // time before timeout
-      // std::cout << "error 2" << "\n";
       msg_form_image_(pImage, *p_image_msg);
-      // std::cout << "error 3" << "\n";
-
       m_pub_->publish(std::move(p_image_msg));
-
-      log_debug(std::string("image ") + std::to_string(pImage->GetFrameId()) +
-                " published to " + topic_);
-      this->m_pDevice->RequeueBuffer(pImage);
-
+      log_debug(std::string("image ") + std::to_string(pImage->GetFrameId()) + " published to " + topic_);
     } catch (std::exception& e) {
-      if (pImage) {
-        m_pDevice->RequeueBuffer(pImage);
-        pImage = nullptr;
-        log_warn(std::string("Exception occurred while publishing an image\n") +
-                 e.what());
+      log_warn(std::string("Exception occurred while publishing an image\n") + e.what());
+    }
+    try {
+      m_pDevice->RequeueBuffer(pImage);
+    } catch (std::exception& e) {
+      log_warn(std::string("RequeueBuffer failed: ") + e.what());
+    }
+
+    if (stream_stats_period_s_ > 0 && Clock::now() >= next_stats) {
+      next_stats = Clock::now() + stats_period;
+      std::string const stats = stream_stats_(changed);
+      if (changed) {
+        log_warn("Stream losses: " + stats);
+        checks_since_logged = 0;
+      } else if (++checks_since_logged >= checks_per_heartbeat) {
+        log_info("Stream: " + stats);
+        checks_since_logged = 0;
       }
     }
-  };
+  }
 }
 
 void ArenaCameraNode::msg_form_image_(Arena::IImage* pImage,
