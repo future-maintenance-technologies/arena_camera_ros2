@@ -88,6 +88,7 @@ class ArenaCameraNode : public rclcpp::Node
   // Trigger selection: "continuous" (free-run), "encoder", or "action" (PTP sync)
   std::string trigger_source_;
   int encoder_divider_;
+  double line_rate_hz_;  // continuous mode only: fixed line rate [Hz]; 0 = the camera's default
 
   // PTP: keep clocks (and therefore image timestamps) comparable across cameras.
   // The synchronized trigger itself is fired by the separate

@@ -92,6 +92,11 @@ void ArenaCameraNode::parse_parameters_()
     nextParameterToDeclare = "encoder_divider";
     encoder_divider_ = this->declare_parameter("encoder_divider", 65535);
 
+    // Free-run line rate for line scan cameras in continuous mode, e.g. to stand in for the encoder at a given
+    // vehicle speed on a stationary vehicle. 0 keeps the camera's own default.
+    nextParameterToDeclare = "line_rate_hz";
+    line_rate_hz_ = this->declare_parameter("line_rate_hz", 0.0);
+
     nextParameterToDeclare = "ptp_enable";
     ptp_enable_ = this->declare_parameter("ptp_enable", true);
 
@@ -660,6 +665,30 @@ void ArenaCameraNode::set_nodes_trigger_mode_()
   else {
     Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerMode", "Off");
     log_info("\ttrigger_source=continuous (free-run)");
+    if (line_rate_hz_ > 0) {
+      // SFNC line scan feature first; cameras without it get the equivalent frame rate (lines per frame = Height).
+      try {
+        if (GenApi::IsWritable(nodemap->GetNode("AcquisitionLineRateEnable")))
+          Arena::SetNodeValue<bool>(nodemap, "AcquisitionLineRateEnable", true);
+        Arena::SetNodeValue<double>(nodemap, "AcquisitionLineRate", line_rate_hz_);
+        log_info("\tAcquisitionLineRate requested " + std::to_string(line_rate_hz_) + " Hz, camera reports " +
+                 std::to_string(Arena::GetNodeValue<double>(nodemap, "AcquisitionLineRate")) + " Hz");
+      } catch (GenICam::GenericException& e) {
+        log_warn(std::string("\tAcquisitionLineRate not settable (") + e.GetDescription() +
+                 "); using AcquisitionFrameRate instead");
+        try {
+          double const lines = static_cast<double>(Arena::GetNodeValue<int64_t>(nodemap, "Height"));
+          Arena::SetNodeValue<bool>(nodemap, "AcquisitionFrameRateEnable", true);
+          Arena::SetNodeValue<double>(nodemap, "AcquisitionFrameRate", line_rate_hz_ / lines);
+          log_info("\tAcquisitionFrameRate requested " + std::to_string(line_rate_hz_ / lines) +
+                   " fps, camera reports " +
+                   std::to_string(Arena::GetNodeValue<double>(nodemap, "AcquisitionFrameRate")) + " fps (" +
+                   std::to_string(lines) + " lines/frame)");
+        } catch (GenICam::GenericException& e2) {
+          log_warn(std::string("\tcould not set the free-run rate either: ") + e2.GetDescription());
+        }
+      }
+    }
   }
 }
 
